@@ -105,7 +105,11 @@ static void snull_setup_pool(struct net_device *dev)
 
 	priv->ppool = NULL;
 	for (i = 0; i < pool_size; i++) {
+		/* GFP_KERNEL: process context, allowed to sleep/wait for memory,
+		 * normal allocation path. GFP_ATOMIC is for interrupt handlers
+		 * or code holding a spinlock, where sleeping is not allowed. */
 		pkt = kmalloc (sizeof (struct snull_packet), GFP_KERNEL);
+
 		if (pkt == NULL) {
 			printk (KERN_NOTICE "Ran out of memory allocating packet pool\n");
 			return;
@@ -186,7 +190,10 @@ static void snull_enqueue_buf(struct net_device *dev, struct snull_packet *pkt)
 	struct snull_priv *priv = netdev_priv(dev);
 
 	spin_lock_irqsave(&priv->lock, flags);
+	/* every node inserted into rx_queue must have its own `next` set
+	 * explicitly here — never rely on its previous stale value */
 	pkt->next = NULL;
+	PDEBUG("snull-evt: enqueue dev=%s\n", dev->name);
 	if (priv->rx_queue_tail)
 		priv->rx_queue_tail->next = pkt;
 	else
@@ -280,7 +287,7 @@ static int snull_config(struct net_device *dev, struct ifmap *map)
 		return -EOPNOTSUPP;
 	}
 
-	/* Allow changing the IRQ */
+	/* Allow changing the IRQ, e.g. `sudo ifconfig sn0 irq 11` */
 	if (map->irq != dev->irq) {
 		dev->irq = map->irq;
         	/* request_irq() is delayed to open-time */
@@ -299,6 +306,8 @@ static void snull_rx(struct net_device *dev, struct snull_packet *pkt, int napi_
 {
 	struct sk_buff *skb;
 	struct snull_priv *priv = netdev_priv(dev);
+
+	PDEBUG("snull-evt: rx dev=%s datalen=%d napi=%d\n", dev->name, pkt->datalen, napi_mode);
 
 	/*
 	 * The packet has been retrieved from the transmission
@@ -348,11 +357,16 @@ static int snull_poll(struct napi_struct *napi, int budget)
 	if (npackets < budget) {
 		unsigned long flags;
 		spin_lock_irqsave(&priv->lock, flags);
+		/* napi_complete_done() returns false if napi_schedule_prep()
+		 * was called again before we got here — in that case it must
+		 * stay on the poll list instead of being marked complete. */
 		if (napi_complete_done(napi, npackets))
 			snull_rx_ints(dev, 1);
 		spin_unlock_irqrestore(&priv->lock, flags);
 		//return 0; // fall in return packets
 	}
+	if (npackets)
+		PDEBUG("snull-evt: poll dev=%s npackets=%d\n", dev->name, npackets);
 	/* We couldn't process everything. */
 	return npackets;
 }
@@ -385,6 +399,7 @@ static void snull_regular_interrupt(int irq, void *dev_id, struct pt_regs *regs)
 	/* retrieve statusword: real netdevices use I/O instructions */
 	statusword = priv->status;
 	priv->status = 0;
+	PDEBUG("snull-evt: irq_enter dev=%s status=0x%x mode=regular\n", dev->name, statusword);
 	if (statusword & SNULL_RX_INTR) {
 		/* send it to snull_rx for handling */
 		pkt = priv->rx_queue;
@@ -440,6 +455,12 @@ static void snull_napi_interrupt(int irq, void *dev_id, struct pt_regs *regs)
 	/* retrieve statusword: real netdevices use I/O instructions */
 	statusword = priv->status;
 	priv->status = 0;
+	PDEBUG("snull-evt: irq_enter dev=%s status=0x%x mode=napi\n", dev->name, statusword);
+	/*
+	 * napi_schedule_prep():
+	 * Returns true (1) if the state is clear and it successfully locks the instance.
+	 * Returns false (0) if the instance is disabled (NAPI_STATE_DISABLE) or already scheduled.
+	 */
 	if (statusword & SNULL_RX_INTR && napi_schedule_prep(&priv->napi)) {
 		snull_rx_ints(dev, 0);  /* Disable further interrupts */
 		__napi_schedule(&priv->napi);
@@ -496,7 +517,7 @@ static void snull_hw_tx(char *buf, int len, struct net_device *dev)
 	 * Ethhdr is 14 bytes, but the kernel arranges for iphdr
 	 * to be aligned (i.e., ethhdr is unaligned)
 	 */
-	ih = (struct iphdr *)(buf+sizeof(struct ethhdr));
+	ih = (struct iphdr *)(buf+sizeof(struct ethhdr)); /* move buf pointer to the ip header */
 	saddr = &ih->saddr;
 	daddr = &ih->daddr;
 
@@ -522,9 +543,12 @@ static void snull_hw_tx(char *buf, int len, struct net_device *dev)
 	 * receive interrupt on the twin device, then  a
 	 * transmission-done on the transmitting device
 	 */
+	/* send to dest */
 	dest = snull_devs[dev == snull_devs[0] ? 1 : 0];
 	priv = netdev_priv(dest);
 	tx_buffer = snull_get_tx_buffer(dev);
+
+	PDEBUG("snull-evt: hw_tx dev=%s dest=%s len=%d\n", dev->name, dest->name, len);
 
 	if(!tx_buffer) {
 		PDEBUG("Out of tx buffer, len is %i\n",len);
@@ -538,10 +562,12 @@ static void snull_hw_tx(char *buf, int len, struct net_device *dev)
 	snull_enqueue_buf(dest, tx_buffer);
 	if (priv->rx_int_enabled) {
 		priv->status |= SNULL_RX_INTR;
+		PDEBUG("snull-evt: irq dev=%s type=RX\n", dest->name);
 		snull_interrupt(0, dest, NULL);
 	}
 
 	priv = netdev_priv(dev);
+	/* per-packet info, not yet folded into priv->stats */
 	priv->tx_packetlen = len;
 	priv->tx_packetdata = buf;
 	priv->status |= SNULL_TX_INTR;
@@ -551,8 +577,10 @@ static void snull_hw_tx(char *buf, int len, struct net_device *dev)
 		PDEBUG("Simulate lockup at %ld, txp %ld\n", jiffies,
 				(unsigned long) priv->stats.tx_packets);
 	}
-	else
+	else {
+		PDEBUG("snull-evt: irq dev=%s type=TX\n", dev->name);
 		snull_interrupt(0, dev, NULL);
+	}
 }
 
 /*
@@ -566,6 +594,7 @@ static int snull_tx(struct sk_buff *skb, struct net_device *dev)
 
 	data = skb->data;
 	len = skb->len;
+	PDEBUG("snull-evt: tx dev=%s len=%d\n", dev->name, len);
 	if (len < ETH_ZLEN) {
 		memset(shortpkt, 0, ETH_ZLEN);
 		memcpy(shortpkt, skb->data, skb->len);
@@ -640,7 +669,7 @@ static int snull_header(struct sk_buff *skb, struct net_device *dev,
 	struct ethhdr *eth = (struct ethhdr *)skb_push(skb,ETH_HLEN);
 
 	eth->h_proto = htons(type);
-	memcpy(eth->h_source, saddr ? saddr : dev->dev_addr, dev->addr_len);
+	memcpy(eth->h_source, saddr ? saddr : dev->dev_addr, dev->addr_len); 
 	memcpy(eth->h_dest,   daddr ? daddr : dev->dev_addr, dev->addr_len);
 	eth->h_dest[ETH_ALEN-1]   ^= 0x01;   /* dest is us xor 1 */
 	return (dev->hard_header_len);
@@ -732,6 +761,7 @@ static void snull_init(struct net_device *dev)
 
 	snull_rx_ints(dev, 1);		/* enable receive interrupts */
 	snull_setup_pool(dev);
+
 }
 
 /*
@@ -780,6 +810,8 @@ static int snull_init_module(void)
 			goto rollback;
 		}
 
+		/* 0 = registration succeeded; negative errno (e.g. -EINVAL,
+		 * -ENODEV) = registration failed */
 		if ((result = register_netdev(snull_devs[i]))) {
 			printk("snull: error %i registering device \"%s\"\n",
 					result, snull_devs[i]->name);

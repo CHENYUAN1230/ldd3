@@ -16,6 +16,10 @@ modules.order
 *.mod
 *.a
 
+# python
+__pycache__/
+*.pyc
+
 # misc-progs
 nbtest 
 load50 
